@@ -1,0 +1,112 @@
+name: "Deployment - Staging Environment Automation"
+
+on:
+  workflow_call:
+    inputs:
+      cluster_name:
+        description: 'Target EKS Cluster Name'
+        required: false
+        default: 'staging-core-cluster'
+        type: string
+      namespace:
+        description: 'Target Kubernetes Namespace'
+        required: false
+        default: 'staging'
+        type: string
+    secrets:
+      AWS_ROLE_ARN:
+        description: 'AWS IAM Role ARN for Staging OIDC Access'
+        required: true
+      SLACK_WEBHOOK_URL:
+        description: 'Webhook for pipeline alert routing'
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: "us-east-1"
+
+jobs:
+  stage_rollout:
+    name: "Staging Progressive Deployment & Gates"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Manifests & Automation Scripts
+        uses: actions/checkout@v4
+
+      # OIDC Authentication for Staging Zone
+      - name: Authenticate via AWS OIDC Link
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      - name: Configure Kubeconfig Session Context
+        run: |
+          aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ inputs.cluster_name }}
+
+      # 1. Deploy
+      - name: Deploy Manifests to EKS Staging Cluster
+        run: |
+          kubectl apply -f ./k8s/stage/ -n ${{ inputs.namespace }}
+
+      # 2. kubectl wait
+      - name: Wait for Staging Component Readiness
+        run: |
+          kubectl rollout status deployment/web-app-backend -n ${{ inputs.namespace }} --timeout=120s
+          kubectl wait --namespace ${{ inputs.namespace }} \
+            --for=condition=ready pod \
+            -l app=web-app-backend \
+            --timeout=120s
+
+      # 3. Health Check
+      - name: Execute Live Endpoint Verification
+        run: |
+          STAGE_URL=$(kubectl get ingress web-app-ingress -n ${{ inputs.namespace }} -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          
+          for i in {1..5}; do
+            STATUS=$(curl -o /dev/null -s -w "%{http_code}" http://$STAGE_URL/health || true)
+            if [ "$STATUS" -eq 200 ]; then
+              echo "Staging structural verification passed!"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Staging structural target unavailable." && exit 1
+
+      # 4. Smoke Test
+      - name: Execute Base Smoke Suite
+        run: |
+          chmod +x ./scripts/verify_cluster.py
+          python3 ./scripts/verify_cluster.py
+
+      # 5. Integration Tests
+      # Validates dependencies across your 3-tier components (Frontend -> API -> DB)
+      - name: Run Cross-Component Integration Tests
+        run: |
+          echo "Executing integration test cases against staging architecture..."
+          # Example using a python or postman/newman execution suite
+          python3 -m pytest tests/integration/
+
+      # 6. Performance Tests
+      # Simulates production load constraints using tools like k6 or Locust before releasing
+      - name: Run Load & Performance Profiling
+        run: |
+          echo "Spinning up headless performance testing matrix..."
+          # Running a sample k6 load script checked into your automation repository
+          docker run --rm -i loadtesting/k6 run - <tests/performance/load_profile.js
+
+      # 7. Notification
+      - name: Send Staging Status Notification
+        uses: rtCamp/action-slack-notify@v2
+        if: always()
+        env:
+          SLACK_CHANNEL: staging-deployments
+          SLACK_COLOR: ${{ job.status == 'success' ? '#2eb886' : '#a30200' }}
+          SLACK_MESSAGE: "Staging Pipeline Finished with: ${{ job.status }}\nPerformance & Integration Suites complete."
+          SLACK_TITLE: "EKS Staging Deployment Gate"
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -1,0 +1,60 @@
+name: "Pull Request - Speculative Infrastructure Plan"
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tf-components/**'
+      - 'modules/**'
+
+permissions:
+  id-token: write    # Required for AWS OIDC authentication
+  contents: read     # Required to check out code
+
+env:
+  AWS_REGION: "us-east-1"
+  AWS_ROLE_ARN: "arn:aws:iam::123456789:role/github-actions-terraform"
+
+jobs:
+  speculative_plan:
+    name: "Generate Speculative Terraform Plan"
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Setup Runtime Essentials
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      # 2. OIDC Login
+      - name: Authenticate via AWS OIDC Link
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      # 3. terraform init
+      - name: Terraform Init
+        working-directory: tf-components/03-eks-cluster
+        run: terraform init
+
+      # 4. & 5. terraform plan & Save tfplan
+      # Generates a speculative plan and outputs it directly to a binary file
+      - name: Terraform Speculative Plan
+        working-directory: tf-components/03-eks-cluster
+        run: terraform plan -out=tfplan.binary
+
+      # 6. Upload Artifact
+      - name: Upload Saved Terraform Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: speculative-tfplan
+          path: tf-components/03-eks-cluster/tfplan.binary
+          retention-days: 7 # Kept temporary to protect metadata while ensuring availability for review

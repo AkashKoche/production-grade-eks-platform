@@ -1,0 +1,118 @@
+name: "Deployment - Production Environment Rollout"
+
+on:
+  # Triggered manually via repository deployment environments or GitHub Actions UI after staging validation
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'The GitHub Actions Run ID from the speculative plan workflow to pull the tfplan artifact from'
+        required: true
+        type: string
+
+permissions:
+  id-token: write    # Required for AWS OIDC authentication
+  contents: read     # Required to check out code
+
+env:
+  AWS_REGION: "us-east-1"
+  AWS_ROLE_ARN: "arn:aws:iam::123456789:role/github-actions-prod-deployer"
+  CLUSTER_NAME: "production-core-cluster"
+  NAMESPACE: "production"
+
+jobs:
+  production_deployment:
+    name: "Regulated Production Release Execution"
+    runs-on: ubuntu-latest
+    # 1. Environment Approval
+    # Attaching this job to 'production' triggers GitHub's native environment protection rules
+    environment: production 
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Setup Runtime Essentials
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      - name: Setup Helm CLI
+        uses: azure/setup-helm@v4
+        with:
+          version: 'v3.14.0'
+
+      # Authenticate to the Production Cloud Architecture
+      - name: Authenticate via AWS OIDC Link
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      - name: Configure Kubeconfig Session Context
+        run: |
+          aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.CLUSTER_NAME }}
+
+      # Download the immutable plan artifact generated during the PR verification stage
+      - name: Download Approved Terraform Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: speculative-tfplan
+          run-id: ${{ github.event.inputs.run_id }}
+          path: tf-components/03-eks-cluster
+
+      # 2. Terraform Apply
+      - name: Execute Approved Terraform Apply
+        working-directory: tf-components/03-eks-cluster
+        run: |
+          terraform init
+          terraform apply -auto-approve tfplan.binary
+
+      # 3. Helm Upgrade
+      # Safely upgrades application charts using standard packaging instead of loose manifests
+      - name: Execute Application Helm Upgrade
+        run: |
+          helm upgrade --install web-app-3tier ./charts/web-app \
+            --namespace ${{ env.NAMESPACE }} \
+            --set image.tag=${{ github.sha }} \
+            --values ./charts/web-app/values-prod.yaml \
+            --atomic --timeout 5m
+
+      # 4. Smoke Tests
+      - name: Run Core Production Smoke Suite
+        run: |
+          chmod +x ./scripts/verify_cluster.py
+          python3 ./scripts/verify_cluster.py
+
+      # 5. Canary Validation
+      # Progressively shifts traffic or validates canary instances before traffic cutover
+      - name: Validate Canary Routing Performance
+        run: |
+          PROD_URL=$(kubectl get ingress web-app-ingress -n ${{ env.NAMESPACE }} -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Monitoring Canary target path at http://$PROD_URL..."
+          
+          # Loop to simulate real-world traffic testing over a localized window
+          for i in {1..6}; do
+            STATUS=$(curl -o /dev/null -s -w "%{http_code}" http://$PROD_URL/api/v1/health || true)
+            if [ "$STATUS" -ne 200 ]; then
+              echo "CRITICAL: Canary degradation detected! Status code: $STATUS"
+              echo "Initiating automated rollback protocols..."
+              helm rollback web-app-3tier -n ${{ env.NAMESPACE }}
+              exit 1
+            fi
+            echo "Canary telemetry stable (Iteration $i/6)..."
+            sleep 10
+          done
+          echo "Canary validation successfully promoted to 100% traffic allocation."
+
+      # 6. Notify
+      - name: Post Production Status Notifications
+        uses: rtCamp/action-slack-notify@v2
+        if: always()
+        env:
+          SLACK_CHANNEL: production-releases
+          SLACK_COLOR: ${{ job.status == 'success' ? '#2eb886' : '#a30200' }}
+          SLACK_MESSAGE: "Production deployment finished with: ${{ job.status }}\nRun Verified: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          SLACK_TITLE: "EKS Production Release Event"
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}

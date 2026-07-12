@@ -1,0 +1,98 @@
+name: "Deployment - Dev Environment Automation"
+
+on:
+  # Can be triggered automatically upon completion of the build pipeline
+  workflow_run:
+    workflows: ["Pull Request - Speculative Infrastructure Plan"] # Or your image build workflow
+    types:
+      - completed
+  # Allows for manual overrides/re-runs if necessary
+  workflow_dispatch:
+
+permissions:
+  id-token: write    # Required for AWS OIDC authentication
+  contents: read     # Required to check out code
+
+env:
+  AWS_REGION: "us-east-1"
+  AWS_ROLE_ARN: "arn:aws:iam::123456789:role/github-actions-dev-deployer"
+  CLUSTER_NAME: "dev-core-cluster"
+  NAMESPACE: "development"
+
+jobs:
+  deploy_to_dev:
+    name: "Automated Dev Rollout & Verification"
+    runs-on: ubuntu-latest
+    # Enforces that a workflow_run trigger must have actually succeeded
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+
+    steps:
+      # 1. Checkout
+      - name: Checkout Manifests & Scripts
+        uses: actions/checkout@v4
+
+      # OIDC Login to communicate with AWS EKS
+      - name: Authenticate via AWS OIDC Link
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      - name: Configure Kubeconfig Session Context
+        run: |
+          aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.CLUSTER_NAME }}
+
+      # 2. Deploy
+      - name: Deploy Manifests to EKS Dev Cluster
+        run: |
+          # Applies your Kubernetes deployment manifests or Helm charts
+          kubectl apply -f ./k8s/dev/ -n ${{ env.NAMESPACE }}
+
+      # 3. kubectl wait
+      # Blocks the pipeline until the pods are rolled out and running cleanly
+      - name: Wait for Deployment Rollout
+        run: |
+          kubectl rollout status deployment/web-app-frontend -n ${{ env.NAMESPACE }} --timeout=90s
+          kubectl wait --namespace ${{ env.NAMESPACE }} \
+            --for=condition=ready pod \
+            -l app=web-app-frontend \
+            --timeout=120s
+
+      # 4. Health Check
+      # Validates the networking path (Ingress/ALB) responds with a 200 OK
+      - name: Execute Endpoint Health Check
+        run: |
+          DEV_URL=$(kubectl get ingress web-app-ingress -n ${{ env.NAMESPACE }} -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Testing endpoint: http://$DEV_URL/health"
+          
+          # Retry loop up to 5 times to account for DNS propagation or ALB warming
+          for i in {1..5}; do
+            STATUS=$(curl -o /dev/null -s -w "%{http_code}" http://$DEV_URL/health || true)
+            if [ "$STATUS" -eq 200 ]; then
+              echo "Health check passed!"
+              exit 0
+            fi
+            echo "Health check returned $STATUS. Retrying in 10 seconds..."
+            sleep 10
+          done
+          echo "Health check failed." && exit 1
+
+      # 5. Smoke Test
+      - name: Execute Post-Deployment Smoke Tests
+        run: |
+          # Runs targeted integration tests against the live environment
+          chmod +x ./scripts/verify_cluster.py
+          python3 ./scripts/verify_cluster.py
+
+      # 6. Notification
+      # Reports the execution outcome directly to Discord, Slack, or Microsoft Teams
+      - name: Send Deployment Notification
+        uses: rtCamp/action-slack-notify@v2
+        if: always() # Runs on success or failure to keep the team updated
+        env:
+          SLACK_CHANNEL: dev-deployments
+          SLACK_COLOR: ${{ job.status == 'success' ? '#2eb886' : '#a30200' }}
+          SLACK_MESSAGE: "Dev Deployment Status: ${{ job.status }}\nCommit: ${{ github.sha }}\nTriggered by: ${{ github.actor }}"
+          SLACK_TITLE: "EKS Dev Environment Deployment"
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}

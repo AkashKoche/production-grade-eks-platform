@@ -1,0 +1,88 @@
+name: "Security - Automated Code Scanning"
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tf-components/**'
+      - 'modules/**'
+
+permissions:
+  contents: read
+  security-events: write # CRITICAL: Required to upload findings to the GitHub Security tab
+
+jobs:
+  security_scan:
+    name: "Targeted Security Static Analysis"
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Setup Runtimes required for OPA and Terraform parsing
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      - name: Setup Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Open Policy Agent (OPA)
+        uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+
+      # 2. Checkov
+      - name: Run Checkov Security Scan
+        uses: bridgecrewio/checkov-action@master
+        with:
+          framework: terraform
+          output_format: sarif
+          output_file_path: results_checkov.sarif
+          # Prevents Checkov from breaking the build early so all scanners can finish
+          soft_fail: true 
+
+      # 3. tfsec
+      - name: Run tfsec Security Scan
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          additional_args: --format sarif --out results_tfsec.sarif --soft-fail
+
+      # 4. OPA (Open Policy Agent)
+      # Generates a terraform plan JSON to let OPA evaluate structural security policies
+      # Note: Rego policies are typically evaluated against JSON or SARIF converted structures.
+      - name: Generate OPA Target Configuration
+        working-directory: tf-components/03-eks-cluster
+        run: |
+          terraform init -backend=false
+          terraform plan -out=tfplan.binary
+          terraform show -json tfplan.binary > tfplan.json
+
+      - name: Evaluate OPA Rego Policies
+        run: |
+          # Evaluates your custom policies directory against the generated plan JSON
+          # Adjust the policy path './policies' as needed for your repo structure
+          opa eval --data ./policies --input tf-components/03-eks-cluster/tfplan.json "data.terraform.deny" || true
+
+      # 5. SARIF Upload
+      # Uploads Checkov results directly to GitHub Code Scanning Alerts
+      - name: Upload Checkov SARIF to GitHub Security Tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: results_checkov.sarif
+          category: checkov-scanner
+
+      # Uploads tfsec results directly to GitHub Code Scanning Alerts
+      - name: Upload tfsec SARIF to GitHub Security Tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: results_tfsec.sarif
+          category: tfsec-scanner

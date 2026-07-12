@@ -1,0 +1,87 @@
+name: "Pull Request - Terraform Quality & Security Guardrails"
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tf-components/**'
+      - 'modules/**'
+
+permissions:
+  contents: read
+  pull-requests: write # Required if tools need to comment on the PR
+
+jobs:
+  pr_validation:
+    name: "Terraform Static Analysis & Security Scan"
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Setup Runtimes required for tools
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      - name: Setup Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.50.0
+
+      # 2. terraform fmt
+      - name: Check Terraform Formatting
+        run: terraform fmt -check -recursive
+
+      # 3. terraform validate
+      # Note: Basic validation requires running 'init' first to download providers/modules.
+      # Setting this to check the primary EKS component directory as per your production pipeline.
+      - name: Terraform Init & Validate
+        working-directory: tf-components/03-eks-cluster
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      # 4. tflint
+      - name: Run TFLint Analysis
+        run: |
+          tflint --init
+          tflint -f compact --recursive
+
+      # 5. Checkov
+      - name: Run Checkov Static Analysis
+        uses: bridgecrewio/checkov-action@master
+        with:
+          framework: terraform
+          output_format: cli,sarif
+          output_file_path: console,results_checkov.sarif
+
+      # 6. tfsec
+      - name: Run tfsec Security Scan
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          additional_args: --format sarif --out results_tfsec.sarif
+          
+      # 7. Python Validation
+      - name: Run Python Infrastructure Policy Validation
+        run: |
+          chmod +x ./scripts/validate_tf.py
+          python3 ./scripts/validate_tf.py
+
+      # 8. Upload Results
+      - name: Upload Security & Scan Reports
+        uses: actions/upload-artifact@v4
+        if: always() # Ensures logs are uploaded even if an earlier scan step fails
+        with:
+          name: terraform-quality-reports
+          path: |
+            *.sarif

@@ -1,0 +1,82 @@
+name: "Production - Infrastructure Apply Execution"
+
+on:
+  # Triggered manually via repository deployment environments or GitHub Actions UI after review
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'The GitHub Actions Run ID from the speculative plan workflow to pull the tfplan artifact from'
+        required: true
+        type: string
+
+permissions:
+  id-token: write    # Required for AWS OIDC authentication
+  contents: read     # Required to check out code
+
+env:
+  AWS_REGION: "us-east-1"
+  AWS_ROLE_ARN: "arn:aws:iam::123456789:role/github-actions-terraform"
+
+jobs:
+  apply_infrastructure:
+    name: "Execute Approved Production Rollout"
+    runs-on: ubuntu-latest
+    # Using an environment allows you to enforce required reviewers/approvals in GitHub UI
+    environment: production 
+
+    steps:
+      # 1. Checkout
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Setup Runtime Essentials
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      # 2. Download tfplan Artifact
+      # This downloads the specific binary generated during the PR phase
+      - name: Download Approved Terraform Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: speculative-tfplan
+          run-id: ${{ github.event.inputs.run_id }}
+          path: tf-components/03-eks-cluster
+
+      # OIDC Login to live infrastructure
+      - name: Authenticate via AWS OIDC Link
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      # Initialize backend configuration to match the state file
+      - name: Terraform Init
+        working-directory: tf-components/03-eks-cluster
+        run: terraform init
+
+      # 3. terraform apply
+      # Directing apply to use the binary bypasses a new planning phase entirely
+      - name: Execute Approved Terraform Apply
+        working-directory: tf-components/03-eks-cluster
+        run: terraform apply -auto-approve tfplan.binary
+
+      # 4. Outputs
+      # Extracting production outputs for deployment logging or subsequent jobs
+      - name: Capture Terraform Production Outputs
+        id: tf_outputs
+        working-directory: tf-components/03-eks-cluster
+        run: |
+          echo "=== PRODUCTION DEPLOYMENT OUTPUTS ==="
+          terraform output
+          terraform output -json > deployment_outputs.json
+
+      # 5. Store Outputs
+      - name: Store Deployment Outputs Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-deploy-outputs
+          path: tf-components/03-eks-cluster/deployment_outputs.json
+          retention-days: 30

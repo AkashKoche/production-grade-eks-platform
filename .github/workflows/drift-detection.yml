@@ -1,0 +1,104 @@
+name: "Operations - Scheduled Drift Detection"
+
+on:
+  schedule:
+    # Runs every night at 12:00 AM UTC
+    - cron: '0 0 * * *'
+  # Allows for manual ad-hoc drift checking from the Actions tab
+  workflow_dispatch:
+
+permissions:
+  id-token: write      # Required for AWS OIDC authentication
+  contents: read       # Required to check out code
+  issues: write        # CRITICAL: Required to open GitHub issues when drift is found
+
+env:
+  AWS_REGION: "us-east-1"
+  AWS_ROLE_ARN: "arn:aws:iam::123456789:role/github-actions-prod-deployer"
+
+jobs:
+  detect_drift:
+    name: "Scan Production Infrastructure for Drift"
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Setup Runtime
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      # Authenticate via AWS OIDC Link
+      - name: Authenticate via AWS OIDC Link
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      # 2. terraform plan & Exit Code
+      # Using -detailed-exitcode changes how Terraform returns status:
+      # 0 = Succeeded with empty diff (No changes)
+      # 1 = Error
+      # 2 = Succeeded with non-empty diff (Drift/Changes detected!)
+      # 'continue-on-error: true' ensures an exit code of 2 doesn't crash the pipeline prematurely.
+       Berk:
+      - name: Run Terraform Plan with Detailed Exit Code
+        id: tf_plan
+        working-directory: tf-components/03-eks-cluster
+        continue-on-error: true
+        run: |
+          terraform init
+          terraform plan -detailed-exitcode -no-color > plan_output.txt
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+
+      # 3. Changes?
+      # Capture the log file to pass into the GitHub issue body if drift is confirmed
+      - name: Read Plan Output
+        id: plan_log
+        if: steps.tf_plan.outputs.exit_code == '2'
+        run: |
+          PLAN_TEXT=$(cat tf-components/03-eks-cluster/plan_output.txt | tail -n 50)
+          echo "truncated_plan<<EOF" >> $GITHUB_OUTPUT
+          echo "$PLAN_TEXT" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      # 4. Open Issue
+      # Automatically registers a GitHub tracking issue if the exit code returns '2'
+      - name: Open Drift Detection Tracking Issue
+        if: steps.tf_plan.outputs.exit_code == '2'
+        uses: imjohnbo/issue-bot@v3
+        with:
+          assignees: "@infrastructure-leads"
+          labels: "bug, drift-detected, automated-alert"
+          title: "🚨 Infrastructure Drift Detected in Production Cluster"
+          body: |
+            ### Automated Cloud Drift Notification
+            Live AWS infrastructure configuration has diverged from your defined Terraform state.
+
+            #### Code Execution Context:
+            * **Target Directory:** `tf-components/03-eks-cluster`
+            * **Workflow Execution:** [View Run Actions Logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+
+            #### Trailing Plan Metrics:
+            ```text
+            ${{ steps.plan_log.outputs.truncated_plan }}
+            ```
+            _Please run an explicit, approved deployment workflow execution or manually fix the drifted cloud configurations._
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 5. Notify Slack
+      - name: Send Urgent Slack Drift Notification
+        uses: rtCamp/action-slack-notify@v2
+        if: steps.tf_plan.outputs.exit_code == '2'
+        env:
+          SLACK_CHANNEL: platform-alerts
+          SLACK_COLOR: "#ff9900" # Amber warning alert color
+          SLACK_MESSAGE: "🚨 *Production Infrastructure Drift Detected!* \nAn automated GitHub issue has been logged. review details here: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          SLACK_TITLE: "AWS Infrastructure Divergence Alert"
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}

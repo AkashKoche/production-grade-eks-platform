@@ -1,0 +1,43 @@
+# ==========================================
+# Terraform / OpenTofu
+# ==========================================
+# Local micro-directories created by terraform init
+**/.terraform/
+
+# Local state files (State should be stored in S3/Remote backend, not Git)
+*.tfstate
+*.tfstate.*
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Override files (local testing tweaks)
+*.tfvars.json
+*.tfvars
+*.override.tf
+*.override.tf.json
+
+# Ignore CLI configuration files
+.terraformrc
+terraform.rc
+
+# ==========================================
+# Python (for scripts/ directory)
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+ENV/
+
+# ==========================================
+# Operating System & IDEs
+# ==========================================
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
